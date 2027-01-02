@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desk Keyboard typing trainer</title>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Courier+Prime&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#dfe6e4;--paper:#fff;--ink:#17302f;--mute:#7b8f8c;--good:#1b8a5a;--bad:#c8334d;--mark:#ffd54a}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:14px 'Atkinson Hyperlegible',sans-serif;display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+#top{height:70%;display:flex;flex-direction:column;gap:8px;padding:8px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+button,select{font:inherit;padding:5px 10px;border:1px solid var(--ink);background:var(--paper);color:var(--ink);border-radius:4px}
+button:focus-visible{outline:3px solid var(--mark)}
+#stats b{font-size:22px;margin-right:3px}
+#stats span{margin-right:12px}
+#text{flex:1;min-height:60px;overflow:auto;background:var(--paper);padding:14px;font:22px/1.7 'Courier Prime',monospace;border-radius:4px}
+#text i{font-style:normal}
+#text .done{display:none}
+#text .cur{background:var(--mark)}
+#text .err{background:var(--bad);color:#fff}
+progress{width:100%;height:6px}
+#cam{height:30%;position:relative;background:#101c1c;touch-action:none}
+canvas{width:100%;height:100%;display:block}
+#status{position:absolute;left:6px;top:6px;background:#000a;color:#fff;padding:3px 8px;border-radius:4px;pointer-events:none}
+dialog{margin:auto;border:0;border-radius:6px;padding:18px;width:min(92vw,460px)}
+textarea{width:100%;height:120px;font:inherit;margin:8px 0}
+label{display:flex;gap:4px;align-items:center}
+</style>
+</head>
+<body>
+<div id="top">
+  <div class="row">
+    <button id="start">Start camera</button>
+    <button id="restart">Restart</button>
+    <button id="pause">Pause</button>
+    <button id="custom">Use my text</button>
+    <button id="next">New paragraph</button>
+    <select id="mode"><option value="0">Stopwatch</option><option value="15">15 s timer</option><option value="30">30 s timer</option><option value="60" selected>60 s timer</option><option value="120">2 min timer</option></select>
+  </div>
+  <div class="row">
+    <label><input type="checkbox" id="caps" checked>Ignore capitals</label>
+    <label><input type="checkbox" id="assist">Near-key assist</label>
+    <label><input type="checkbox" id="flip" checked>Flip view</label>
+    <label>Tap sensitivity<input type="range" id="sens" min="1" max="10" value="5"></label>
+    <label>Camera view<input type="range" id="pan" min="0" max="100" value="100"></label>
+  </div>
+  <div class="row" id="stats"></div>
+  <progress id="prog" max="1" value="0"></progress>
+  <div id="text"></div>
+</div>
+<div id="cam"><canvas id="cv"></canvas><div id="status">Press “Start camera”. Drag the 4 yellow dots to fit the keyboard to your desk.</div></div>
+<dialog id="dlg"><div id="dbody"></div></dialog>
+
+<script type="module">
+const $=id=>document.getElementById(id), cv=$('cv'), g=cv.getContext('2d'), video=document.createElement('video');
+video.playsInline=true; video.muted=true;
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}}, save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+
+/* ---------- typing engine ---------- */
+const PARAS=["The quick brown fox jumps over the lazy dog. Practice a little every day and your fingers will learn where each key lives.",
+"A calm mind types faster than a hurried one. Keep your wrists relaxed, look at the screen, and let accuracy come before speed.",
+"Rain tapped on the window as the students opened their books. Each line they wrote was a small step toward something bigger."];
+let pi=0,target,pos,ok,bad,miss,wrongAt,elapsed,running,paused,over,shift=false,last=performance.now();
+function reset(t){
+  target=(t??target??PARAS[0]).replace(/[‘’]/g,"'").replace(/[“”]/g,'"').replace(/[–—]/g,'-').replace(/\s+/g,' ').replace(/[^a-zA-Z0-9 .,;:'"!?\-_()\/<>]/g,'').trim()||PARAS[0];
+  pos=ok=bad=elapsed=0;miss={};wrongAt=-1;running=paused=over=shift=false;$('pause').textContent='Pause';
+  $('text').replaceChildren(...[...target].map(c=>Object.assign(document.createElement('i'),{textContent:c})));
+  paint();
+}
+function paint(){
+  [...$('text').children].forEach((e,i)=>e.className=i<pos?'done':i===pos?(wrongAt===pos?'err':'cur'):'');
+  $('prog').value=pos/target.length; stats();
+}
+function nums(){const m=elapsed/60000;return{wpm:m>.02?Math.round(ok/5/m):0,raw:m>.02?Math.round((ok+bad)/5/m):0,cpm:m>.02?Math.round(ok/m):0,acc:ok+bad?Math.round(100*ok/(ok+bad)):100}}
+function stats(){
+  const n=nums(),lim=+$('mode').value,s=(lim?Math.max(0,lim*1000-elapsed):elapsed)/1000;
+  $('stats').innerHTML=[[s.toFixed(1),lim?'s left':'s'],[n.wpm,'WPM'],[n.raw,'raw'],[n.cpm,'CPM'],[n.acc+'%','accuracy'],[bad,'errors'],[load('best',0),'best']].map(([a,b])=>`<span><b>${a}</b>${b}</span>`).join('');
+}
+let ac;
+function beep(f){try{ac??=new AudioContext();const o=ac.createOscillator(),v=ac.createGain();o.frequency.value=f;v.gain.value=.05;o.connect(v).connect(ac.destination);o.start();o.stop(ac.currentTime+.04)}catch{}}
+const flashes={};
+function press(k){
+  if(over||paused||$('dlg').open)return;
+  if(k==='shift'){shift=!shift;flashes[k]={t:performance.now(),c:'#ffd54a'};return}
+  const want=target[pos], ch=shift?upper(k):k; shift=false; running=true;
+  const hit=ch===want||($('caps').checked&&ch.toLowerCase()===want.toLowerCase());
+  flashes[k]={t:performance.now(),c:hit?'#35d07f':'#ff4d6a'};
+  if(hit){ok++;pos++;beep(660)}else{bad++;wrongAt=pos;miss[want]=(miss[want]||0)+1;beep(180)}
+  paint(); if(pos>=target.length)finish();
+}
+function finish(){
+  over=true;running=false;const n=nums();save('best',Math.max(n.wpm,load('best',0)));
+  const hist=[...load('hist',[]),n.wpm].slice(-8);save('hist',hist);
+  const m=Object.entries(miss).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([k,v])=>`${k===' '?'space':k.replace('<','&lt;')} (${v})`).join(', ')||'none';
+  $('dbody').innerHTML=`<h2>${n.wpm} WPM, ${n.acc}% accuracy</h2><p>${ok} correct, ${bad} errors, ${(elapsed/1000).toFixed(1)} s</p><p>Most missed: ${m}</p><p>Recent WPM: ${hist.join(', ')}</p><br><button id="again">Try again</button>`;
+  $('dlg').showModal();$('again').onclick=()=>{$('dlg').close();reset()};stats();
+}
+$('restart').onclick=()=>reset(); $('next').onclick=()=>reset(PARAS[++pi%PARAS.length]);
+$('mode').onchange=()=>reset();
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause'};
+$('custom').onclick=()=>{paused=true;$('dbody').innerHTML='<h3>Paste your paragraph</h3><textarea id="ta"></textarea><button id="use">Use this text</button> <button id="no">Cancel</button>';$('dlg').showModal();
+  $('use').onclick=()=>{$('dlg').close();reset($('ta').value||target)};$('no').onclick=()=>{$('dlg').close();paused=false}};
+addEventListener('keydown',e=>{if($('dlg').open||e.ctrlKey||e.metaKey||e.key.length>1)return;e.preventDefault();shift=false;press(e.key)});
+
+/* ---------- virtual keyboard ---------- */
+const KEYS=[],W=12,H=5;
+const add=(k,x,y,w=1)=>KEYS.push({k,x,y,w});
+['1234567890-','qwertyuiop',"asdfghjkl;'",'zxcvbnm,./'].forEach((r,y)=>[...r].forEach((k,i)=>add(k,i+[0,.5,.75,1.25][y],y)));
+add('shift',0,3,1.25);add('shift',11.25,3,.75);add(' ',3,4,6);
+const upper=k=>({'1':'!','9':'(','0':')','-':'_',';':':',"'":'"','/':'?',',':'<','.':'>'}[k]??k.toUpperCase());
+let quad=load('quad',[[.04,.05],[.96,.05],[.82,.95],[.18,.95]]),M,Mi;
+function solve(){ // homography: unit square -> quad (pixels)
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]]=quad.map(([x,y])=>[x*cv.width,y*cv.height]);
+  const dx1=x1-x2,dx2=x3-x2,dx3=x0-x1+x2-x3,dy1=y1-y2,dy2=y3-y2,dy3=y0-y1+y2-y3,d=dx1*dy2-dx2*dy1||1e-6;
+  const a13=(dx3*dy2-dx2*dy3)/d,a23=(dx1*dy3-dx3*dy1)/d;
+  M=[x1-x0+a13*x1,x3-x0+a23*x3,x0,y1-y0+a13*y1,y3-y0+a23*y3,y0,a13,a23,1];
+  const [a,b,c,e,f,h,i,j,k]=M;
+  Mi=[f*k-h*j,c*j-b*k,b*h-c*f,h*i-e*k,a*k-c*i,c*e-a*h,e*j-f*i,b*i-a*j,a*f-b*e];
+}
+const tf=(m,x,y)=>{const w=m[6]*x+m[7]*y+m[8];return[(m[0]*x+m[1]*y+m[2])/w,(m[3]*x+m[4]*y+m[5])/w]};
+function keyAt(px,py){
+  let [u,v]=tf(Mi,px,py);u*=W;v*=H;
+  if($('assist').checked&&!over){const want=target[pos].toLowerCase();const e=KEYS.find(q=>q.k===want);if(e&&Math.hypot(u-e.x-e.w/2,v-e.y-.5)<.9)return e.k}
+  return KEYS.find(q=>u>=q.x&&u<q.x+q.w&&v>=q.y&&v<q.y+1)?.k;
+}
+function drawKeys(now){
+  const want=over?'':target[pos],base=KEYS.find(q=>q.k===want||upper(q.k)===want||q.k===want.toLowerCase());
+  const needShift=!$('caps').checked&&base&&base.k!==want&&!shift;
+  g.textAlign='center';g.textBaseline='middle';g.font=`bold ${Math.max(10,cv.height/18)}px sans-serif`;
+  for(const q of KEYS){
+    const p=[[q.x+.05,q.y+.06],[q.x+q.w-.05,q.y+.06],[q.x+q.w-.05,q.y+.94],[q.x+.05,q.y+.94]].map(([x,y])=>tf(M,x/W,y/H));
+    g.beginPath();p.forEach((c,i)=>i?g.lineTo(...c):g.moveTo(...c));g.closePath();
+    const f=flashes[q.k];
+    g.fillStyle=f&&now-f.t<250?f.c:(needShift?q.k==='shift':q===base)?'#ffd54acc':(q.k==='shift'&&shift)?'#ffd54a88':'#0b222255';
+    g.fill();g.strokeStyle='#8ff3e6';g.lineWidth=1.5;g.stroke();
+    g.fillStyle='#fff';g.fillText(q.k===' '?'space':q.k==='shift'?'⇧':q.k.toUpperCase(),...tf(M,(q.x+q.w/2)/W,(q.y+.5)/H));
+  }
+  g.fillStyle='#ffd54a';for(const [x,y] of quad){g.beginPath();g.arc(x*cv.width,y*cv.height,9,0,7);g.fill()}
+}
+let drag=-1;
+const pt=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]};
+cv.onpointerdown=e=>{const [x,y]=pt(e);drag=quad.findIndex(([a,b])=>Math.hypot((a-x)*cv.width,(b-y)*cv.height)<28);if(drag>=0)cv.setPointerCapture(e.pointerId)};
+cv.onpointermove=e=>{if(drag>=0){quad[drag]=pt(e).map(v=>Math.min(.99,Math.max(.01,v)));solve()}};
+cv.onpointerup=()=>{drag=-1;save('quad',quad)};
+
+/* ---------- camera and finger tracking ---------- */
+let tracker,hands=[],lastFrame=-1,view;
+const COL=['#ff9f43','#54a0ff','#5f27cd','#ee5253','#10ac84'], state={}, cool={};
+$('start').onclick=async()=>{
+  const say=t=>$('status').textContent=t;
+  try{
+    $('start').disabled=true;say('Loading hand tracking…');
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}}});
+    await video.play();
+    const v='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {HandLandmarker,FilesetResolver}=await import(v+'/vision_bundle.mjs');
+    tracker=await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(v+'/wasm'),{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},
+      runningMode:'VIDEO',numHands:2});
+    say('Show both hands');
+  }catch(e){say('Could not start: '+e.message+'. Allow camera access, and open over https or localhost.');$('start').disabled=false}
+};
+function layout(){
+  const vw=video.videoWidth,vh=video.videoHeight,a=cv.width/cv.height;
+  let sw=vw,sh=vw/a;if(sh>vh){sh=vh;sw=vh*a}
+  view={vw,vh,sw,sh,sx:(vw-sw)/2,sy:(vh-sh)*$('pan').value/100};
+}
+const map=l=>{const {vw,vh,sw,sh,sx,sy}=view;const u=cv.width-(l.x*vw-sx)/sw*cv.width,v=(l.y*vh-sy)/sh*cv.height;return[u,$('flip').checked?cv.height-v:v]};
+function detectTaps(now){
+  const s=$('sens').value, minTravel=.17-s*.015, minV=2.2-s*.17;
+  hands.landmarks.forEach((lm,h)=>{
+    const side=hands.handednesses[h][0].categoryName, {vw,vh}=view;
+    const size=Math.hypot((lm[9].x-lm[0].x)*vw,(lm[9].y-lm[0].y)*vh)||1;
+    let best=null;
+    [4,8,12,16,20].forEach((tip,f)=>{
+      const rel=(lm[tip].y-lm[[2,5,9,13,17][f]].y)*vh/size, id=side+f, st=state[id];
+      if(!st||now-st.t>200){state[id]={rel,t:now,travel:0};return}
+      const r=st.rel*.35+rel*.65, vel=(r-st.rel)/((now-st.t)/1000), th=f?1:.7;
+      if(vel>minV*th)st.travel+=r-st.rel;
+      else if(vel<minV*.3){
+        if(st.travel>minTravel*th&&(!best||st.travel>best.s))best={s:st.travel,f,p:map(lm[tip])};
+        st.travel=0;
+      }
+      st.rel=r;st.t=now;
+    });
+    if(best&&now-(cool[side]||0)>170){
+      let k=keyAt(...best.p);
+      if(k&&best.f===0)k=' ';
+      if(k){cool[side]=now;press(k)}
+    }
+  });
+}
+function loop(now){
+  const dt=now-last;last=now;
+  if(running&&!paused&&!over){elapsed+=dt;const lim=+$('mode').value*1000;if(lim&&elapsed>=lim){elapsed=lim;finish()}else stats()}
+  const w=cv.clientWidth,h=cv.clientHeight;
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+  solve();g.clearRect(0,0,w,h);
+  if(video.videoWidth){
+    layout();const {vw,sw,sh,sx,sy}=view,f=$('flip').checked;
+    g.save();g.translate(w,f?h:0);g.scale(-1,f?-1:1);g.drawImage(video,sx,sy,sw,sh,0,0,w,h);g.restore();
+    if(tracker&&video.currentTime!==lastFrame){
+      lastFrame=video.currentTime;hands=tracker.detectForVideo(video,now);
+      $('status').textContent=paused?'Paused':hands.landmarks.length?`Tracking ${hands.landmarks.length} hand(s)`:'No hands in view';
+      detectTaps(now);
+    }
+  }
+  drawKeys(now);
+  hands.landmarks?.forEach(lm=>[4,8,12,16,20].forEach((t,i)=>{g.fillStyle=COL[i];g.beginPath();g.arc(...map(lm[t]),6,0,7);g.fill()}));
+  requestAnimationFrame(loop);
+}
+reset(PARAS[0]);requestAnimationFrame(loop);
+</script>
+</body>
+</html>
